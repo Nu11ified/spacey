@@ -30,7 +30,10 @@ final class Controller: NSObject, NSApplicationDelegate {
     var failedFrames: Set<UUID> = []
     var failures: [UUID: Int] = [:]
     // A window moved while a mouse button was down; the next pass treats the release as a drop.
-    var dragging = false
+    // Where the pointer went down while a window was being dragged, in screen coordinates.
+    var dragOrigin: CGPoint?
+    // Apps Spacey hid because every window they have is parked; shown again when one is needed.
+    var hiddenByManager: Set<pid_t> = []
     var safety: Timer?
     var safetyTicks = 0
     var applied: [UUID: Frame] = [:]
@@ -181,6 +184,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             MacDesktop.setPosition(window, frame)
             state.parkedByManager[id] = nil
         }
+        unhideAll()
         do { try store.save(state) } catch { lastError = error.localizedDescription }
         for observer in axObservers.values { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode) }
         axObservers.removeAll()
@@ -304,7 +308,11 @@ final class Controller: NSObject, NSApplicationDelegate {
         guard enabled else { return }
         guard MacDesktop.trusted else { lastError = DesktopError.accessibility.localizedDescription; pause(); return }
         // Never fight a drag or a resize in progress; snap as soon as it's let go.
-        if NSEvent.pressedMouseButtons != 0 { dragging = true; schedule(delay: 0.12); return }
+        if NSEvent.pressedMouseButtons != 0 {
+            if dragOrigin == nil { dragOrigin = Self.pointer }
+            schedule(delay: 0.12)
+            return
+        }
         // A fullscreen window lives in its own Space; leave everything alone until it exits.
         if MacDesktop.focusedIsFullscreen() { refresh(); return }
         let displays = displays()
@@ -327,8 +335,11 @@ final class Controller: NSObject, NSApplicationDelegate {
             } else {
                 // Dialogs, settings and windows that can't be zoomed float in Others, whatever the app.
                 let claimed = state.categories.contains { $0.apps.contains(window.appID) }
-                let category = window.settings || window.fixedSize && !claimed
-                    ? state.others?.id ?? state.home(for: window.appID) : state.home(for: window.appID)
+                let home = state.home(for: window.appID, guess: Advisor.kind(window.appID))
+                // A small extra window from a browser is a sign-in or share popup: it floats too.
+                let popup = home == "browser" && window.frame.width < 900 && window.frame.height < 820
+                    && (current.values.contains { $0.appID == window.appID } || bindings.values.contains { $0.appID == window.appID })
+                let category = window.settings || window.fixedSize && !claimed || popup ? state.others?.id ?? home : home
                 let live = Set(current.keys).union(bindings.keys)
                 state.windows.append(WindowRecord(id: id, appID: window.appID, title: window.title,
                                                   accessibilityID: window.identifier, category: category,
@@ -339,6 +350,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
         let firstPass = bindings.isEmpty
         bindings = current
+        if firstPass { state.resort(live: Set(current.keys), guess: Advisor.kind) }
         // A closed window with no title or identifier can never be recognised again; forget it.
         state.windows.removeAll { current[$0.id] == nil && $0.title.isEmpty && $0.accessibilityID.isEmpty }
         if !firstPass { created.forEach(classify) }
@@ -347,9 +359,9 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
         state.pruneOverrides(live: Set(bindings.keys), displays: displays)
         state.separate(live: Set(bindings.keys))
-        if dragging {
-            dragging = false
-            swapDropped()
+        if let origin = dragOrigin {
+            dragOrigin = nil
+            swapDropped(from: origin)
         }
         // Windows that were on screen and are now closed or minimized take their empty workspace with them.
         let visible = Set(bindings.filter { !$0.value.minimized }.keys)
@@ -429,6 +441,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             pause()
         }
         overlaysShown = overlays
+        hideParkedApps(plan)
         if retry { schedule(delay: 0.6) }
         installAXObservers()
         refresh()
@@ -436,19 +449,52 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     // Like Hyprland, a window let go over another window swaps places with it; anywhere else it
     // just snaps back into its tile.
-    func swapDropped() {
-        let main = CGDisplayBounds(CGMainDisplayID())
-        let mouse = NSEvent.mouseLocation
-        let x = mouse.x, y = main.height - mouse.y
-        for (id, window) in bindings {
+    func swapDropped(from origin: CGPoint) {
+        let release = Self.pointer
+        // A click, or a drag that barely moved, never swaps anything.
+        guard hypot(release.x - origin.x, release.y - origin.y) > 40 else { return }
+        // The dragged window: one that moved (not resized) away from its tile and is under the pointer.
+        let moved = bindings.compactMap { id, window -> UUID? in
             guard let target = applied[id], lastShown.contains(id), let frame = MacDesktop.frame(window.element),
-                  !MacDesktop.near(frame, target), !target.contains(x: x, y: y) else { continue }
-            if let other = applied.first(where: { $0.key != id && lastShown.contains($0.key) && $0.value.contains(x: x, y: y) })?.key {
-                state.swap(id, other)
-                applied.removeAll()
-            }
-            return
+                  abs(frame.width - target.width) < 30, abs(frame.height - target.height) < 30,
+                  abs(frame.x - target.x) > 40 || abs(frame.y - target.y) > 40,
+                  frame.contains(x: release.x, y: release.y) else { return nil }
+            return id
         }
+        guard moved.count == 1, let id = moved.first,
+              let other = applied.first(where: { $0.key != id && lastShown.contains($0.key) && $0.value.contains(x: release.x, y: release.y) })?.key
+        else { return }
+        state.swap(id, other)
+        applied.removeAll()
+    }
+
+    // The pointer in top-left-origin screen coordinates, like Accessibility frames.
+    static var pointer: CGPoint {
+        let mouse = NSEvent.mouseLocation
+        return CGPoint(x: mouse.x, y: CGDisplayBounds(CGMainDisplayID()).height - mouse.y)
+    }
+
+    // An app whose every window is parked or minimized is hidden, so nothing it has peeks in from a
+    // corner (some apps refuse to go fully offscreen). It's shown again as soon as a window is needed.
+    func hideParkedApps(_ plan: [Placement]) {
+        let away = Set(plan.filter(\.hidden).map(\.id))
+        let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        for (pid, windows) in Dictionary(grouping: bindings, by: { $0.value.pid }) {
+            guard let app = NSRunningApplication(processIdentifier: pid) else { continue }
+            let parked = windows.allSatisfy { away.contains($0.key) || $0.value.minimized }
+            if parked && pid != frontmost && !app.isHidden && windows.contains(where: { !$0.value.minimized }) {
+                if app.hide() { hiddenByManager.insert(pid) }
+            } else if !parked && app.isHidden && hiddenByManager.contains(pid) {
+                app.unhide()
+                hiddenByManager.remove(pid)
+            }
+        }
+        hiddenByManager = hiddenByManager.filter { pid in NSRunningApplication(processIdentifier: pid)?.isHidden == true }
+    }
+
+    func unhideAll() {
+        for pid in hiddenByManager { NSRunningApplication(processIdentifier: pid)?.unhide() }
+        hiddenByManager.removeAll()
     }
 
     // A pass every five seconds catches whatever slipped by: an app moving its own window, a missed

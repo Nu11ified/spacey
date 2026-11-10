@@ -29,7 +29,11 @@ to any category and workspace (a workspace can hold several), and rename, add
 or delete categories.
 
 Windows are sorted into **categories**, such as Agents, Browser, Comms, Notes
-and Media. Each category has **workspaces 1–9**, and each workspace holds one
+and Media. Every window gets one: by the app (Spacey knows the common ones), then
+by the kind of app it says it is (developer tools go to Agents, utilities float
+in Others, and so on), then by Apple Intelligence. A window that landed somewhere
+only for lack of a better place is re-sorted when Spacey starts. Moving a window
+by hand always wins. Each category has **workspaces 1–9**, and each workspace holds one
 window. A new window takes its category's next empty workspace.
 
 Each **monitor** holds the categories you put on it. A vertical monitor can show
@@ -76,8 +80,8 @@ sees only app names, bundle IDs and window titles, and nothing leaves the Mac.
 
 **Others** is the one category that doesn't tile. Finder, System Settings,
 Tailscale, Activity Monitor, password managers and similar small tools go
-there, along with any app's Settings window and windows from unsorted apps that
-can't be zoomed or are dialogs. Apple Intelligence sorts the rest. A window in
+there, along with any app's Settings window, a browser's small sign-in or share
+popups, and windows from unsorted apps that can't be zoomed or are dialogs. Apple Intelligence sorts the rest. A window in
 Others opens in the middle of the screen you're working on, floating over your
 tiles without replacing anything. Minimize or close it and what was underneath is
 exactly as it was. Option-O hides every open Others window, or brings the last
@@ -102,7 +106,10 @@ the nearest workspace of that category that still has a window, or gives its
 space away. The bar only lists workspaces that have a window.
 
 Windows in workspaces that aren't showing are parked just past a screen corner,
-so switching is instant. Fullscreen windows are left alone, and the bar and
+so switching is instant. An app whose windows are all parked is hidden, so
+nothing peeks in from a corner, and it's shown again the moment one is needed.
+A window only swaps places when you drag it onto another one; a click never
+does. Fullscreen windows are left alone, and the bar and
 dock stay out of their Space.
 
 ## Bar and dock

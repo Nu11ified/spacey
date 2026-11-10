@@ -13,11 +13,15 @@ extension Category {
                         "company.thebrowser.Browser", "org.mozilla.firefox"]),
         Category(id: "comms", name: "Comms", letter: "c", icon: "bubble.left.and.bubble.right.fill", color: "#3DDC84",
                  apps: ["com.tinyspeck.slackmacgap", "com.apple.MobileSMS", "com.hnc.Discord", "com.apple.mail",
-                        "com.apple.iCal", "us.zoom.xos", "com.microsoft.teams2", "ru.keepcoder.Telegram", "net.whatsapp.WhatsApp"]),
+                        "com.apple.iCal", "com.apple.AddressBook", "com.apple.FaceTime", "us.zoom.xos", "com.microsoft.teams2", "ru.keepcoder.Telegram", "net.whatsapp.WhatsApp"]),
         Category(id: "notes", name: "Notes", letter: "n", icon: "note.text", color: "#FF9F1C",
-                 apps: ["com.apple.Notes", "notion.id", "md.obsidian", "net.shinyfrog.bear"]),
+                 apps: ["com.apple.Notes", "notion.id", "md.obsidian", "net.shinyfrog.bear", "com.apple.reminders",
+                        "com.apple.TextEdit", "com.apple.iWork.Pages", "com.apple.iWork.Numbers", "com.apple.iWork.Keynote",
+                        "com.apple.Preview", "com.apple.freeform", "com.figma.Desktop", "com.linear", "com.culturedcode.ThingsMac",
+                        "com.microsoft.Word", "com.microsoft.Excel", "com.microsoft.Powerpoint"]),
         Category(id: "media", name: "Media", letter: "m", icon: "music.note", color: "#FF5C8A",
-                 apps: ["com.apple.Music", "com.spotify.client", "com.apple.TV"]),
+                 apps: ["com.apple.Music", "com.spotify.client", "com.apple.TV", "com.apple.podcasts", "com.apple.Photos",
+                        "com.apple.QuickTimePlayerX", "org.videolan.vlc", "com.colliderli.iina"]),
         others,
     ]
 
@@ -29,8 +33,28 @@ extension Category {
                "com.apple.keychainaccess", "com.apple.ScreenSharing", "com.apple.FontBook", "com.apple.Passwords",
                "com.1password.1password", "com.bitwarden.desktop", "com.apple.AppStore", "com.apple.Console",
                "com.apple.Digital-Color-Meter", "com.apple.print.PrinterProxy", "com.apple.BluetoothFileExchange",
-               "com.raycast.macos", "com.surteesstudios.Bartender", "com.apple.Image_Capture", "com.apple.findmy"],
+               "com.raycast.macos", "com.surteesstudios.Bartender", "com.apple.Image_Capture", "com.apple.findmy",
+               "com.apple.Stickies", "com.apple.clock", "com.apple.weather", "com.apple.stocks", "com.apple.Home",
+               "com.apple.ScreenContinuity", "com.carinaneergaard.cap", "so.cap.desktop", "com.carriez.rustdesk",
+               "com.electron.wispr-flow", "com.apple.shortcuts", "com.apple.VoiceMemos", "com.apple.Automator"],
         floating: true)
+}
+
+extension Category {
+    // The category for an app's declared kind (LSApplicationCategoryType), for apps no category
+    // claims by name. Utilities float in Others.
+    public static func guess(forKind kind: String) -> String? {
+        let kind = kind.replacingOccurrences(of: "public.app-category.", with: "")
+        switch kind {
+        case "developer-tools": return "agents"
+        case "social-networking": return "comms"
+        case "productivity", "business", "reference", "education", "books", "news", "graphics-design": return "notes"
+        case "music", "video", "entertainment", "photography", "games", "sports": return "media"
+        case _ where kind.hasSuffix("-games"): return "media"
+        case "utilities", "travel", "weather", "finance", "lifestyle", "healthcare-fitness", "medical", "navigation": return "others"
+        default: return nil
+        }
+    }
 }
 
 // ~/.config/spacey/config.json. Every field is optional.

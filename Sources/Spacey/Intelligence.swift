@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import FoundationModels
 import WorkspaceCore
 
@@ -6,6 +6,13 @@ import WorkspaceCore
 // and to sort a new window from an app no category claims yet. Only app names, bundle IDs and
 // window titles are given to it; nothing leaves the Mac.
 enum Advisor {
+    // The category an app's declared kind suggests (developer tools → Agents, utilities → Others…).
+    static func kind(_ bundleID: String) -> String? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+              let kind = Bundle(url: url)?.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String else { return nil }
+        return WorkspaceCore.Category.guess(forKind: kind)
+    }
+
     static var available: Bool { SystemLanguageModel.default.availability == .available }
 
     static var status: String {

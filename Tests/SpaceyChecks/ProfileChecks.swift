@@ -77,3 +77,29 @@ func othersChecks() -> [(String, () throws -> Void)] { [
         try expect(state.home(for: "com.apple.finder") == "others")
     }),
 ] }
+
+func sortingChecks() -> [(String, () throws -> Void)] { [
+    ("Windows that landed anywhere are re-sorted by app, and ones you placed stay", {
+        var (state, _, _, _, _) = deskState()
+        state.ensureProfile(displays: desk)
+        // Pages fell into Browser because Browser had focus; Tailscale-like utilities into Comms.
+        let pages = WindowRecord(appID: "com.apple.iWork.Pages", title: "Report", category: "browser", workspace: 3)
+        let tool = WindowRecord(appID: "com.example.tool", title: "Tool", category: "comms", workspace: 2)
+        let game = WindowRecord(appID: "com.example.unknown", title: "Thing", category: "comms", workspace: 4)
+        state.windows += [pages, tool, game]
+        // Slack was moved by hand into Notes, which taught Notes the app.
+        let slack = state.windows.first { $0.appID == "com.tinyspeck.slackmacgap" }!.id
+        state.move(window: slack, to: "notes")
+        state.resort(live: Set(state.windows.map(\.id))) { $0 == "com.example.tool" ? "others" : nil }
+        try expect(state.record(pages.id)?.category == "notes")
+        try expect(state.record(tool.id)?.category == "others")
+        try expect(state.record(game.id)?.category == "comms")
+        try expect(state.record(slack)?.category == "notes")
+    }),
+    ("An app's declared kind picks its category", {
+        try expect(Category.guess(forKind: "public.app-category.developer-tools") == "agents")
+        try expect(Category.guess(forKind: "public.app-category.utilities") == "others")
+        try expect(Category.guess(forKind: "public.app-category.puzzle-games") == "media")
+        try expect(Category.guess(forKind: "public.app-category.unheard-of") == nil)
+    }),
+] }

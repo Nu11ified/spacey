@@ -210,6 +210,27 @@ public struct DesktopState: Codable, Equatable, Sendable {
     }
 
     public func record(_ id: UUID) -> WindowRecord? { windows.first { $0.id == id } }
+    // Re-sorts windows that only landed where they are because nothing claimed their app: apps
+    // Spacey has since learned about join their category, and the rest go by what kind of app they
+    // are (`guess`). Apps you moved by hand are claimed, so they stay put.
+    public mutating func resort(live: Set<UUID>, guess: (String) -> String?) {
+        for known in Category.standard {
+            guard let index = categories.firstIndex(where: { $0.id == known.id }) else { continue }
+            let claimed = Set(categories.flatMap(\.apps))
+            categories[index].apps += known.apps.filter { !claimed.contains($0) }
+        }
+        for index in windows.indices {
+            let app = windows[index].appID
+            guard !categories.contains(where: { $0.id == windows[index].category && $0.apps.contains(app) }),
+                  let target = categories.first(where: { $0.apps.contains(app) })?.id ?? guess(app).flatMap({ category($0)?.id }),
+                  target != windows[index].category else { continue }
+            windows[index].category = target
+            windows[index].together = nil
+            windows[index].workspace = category(target)?.overlay == true ? 1
+                : freeWorkspace(in: target, live: live.subtracting([windows[index].id]))
+        }
+    }
+
     public func isOverlay(_ id: UUID) -> Bool { record(id).flatMap { category($0.category) }?.overlay == true }
     public var others: Category? { categories.first { $0.overlay } }
 
@@ -234,8 +255,10 @@ public struct DesktopState: Codable, Equatable, Sendable {
 
     // The category a new window from this app joins: the one that claims the app, else the one
     // in focus, else the first.
-    public func home(for appID: String) -> String {
+    // `guess` is a category suggested by what kind of app it is, used when no category claims it.
+    public func home(for appID: String, guess: String? = nil) -> String {
         categories.first { $0.apps.contains(appID) }?.id
+            ?? guess.flatMap { category($0)?.id }
             ?? focusedCategory.flatMap { category($0) }.flatMap { $0.overlay ? nil : $0.id } ?? categories[0].id
     }
 

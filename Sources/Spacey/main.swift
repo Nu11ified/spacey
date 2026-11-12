@@ -26,16 +26,19 @@ final class Controller: NSObject, NSApplicationDelegate {
     var spareKeys: [String] = []
     var chordTimer: DispatchWorkItem?
     var hotKeyHandler: EventHandlerRef?
-    // Windows that refused their tile size four times in a row: they sit centred in their spot.
-    var failedFrames: Set<UUID> = []
+    // Windows that refused a tile size four times in a row, and the size they refused: they sit
+    // centred in their spot until the tile changes.
+    var refused: [UUID: Frame] = [:]
     var failures: [UUID: Int] = [:]
-    // A window moved while a mouse button was down; the next pass treats the release as a drop.
+    // When the monitors last changed. Nothing moves until they've stopped changing: a dock brings
+    // its displays up one at a time, and each step would otherwise shuffle every window.
+    var screensChanged: Date?
     // Where the pointer went down while a window was being dragged, in screen coordinates.
     var dragOrigin: CGPoint?
     // Apps Spacey hid because every window they have is parked; shown again when one is needed.
-    var hiddenByManager: Set<pid_t> = []
+    // Kept with the time of hiding, because hiding takes a moment to show in an app's state.
+    var hiddenByManager: [pid_t: Date] = [:]
     var safety: Timer?
-    var safetyTicks = 0
     var applied: [UUID: Frame] = [:]
     var lastError: String?
     var accessTimer: Timer?
@@ -115,10 +118,8 @@ final class Controller: NSObject, NSApplicationDelegate {
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                                object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.failedFrames.removeAll()
-                self?.applied.removeAll()
-                self?.refresh()
-                self?.schedule(delay: 0.8)
+                self?.screensChanged = Date()
+                if self?.enabled == true { self?.schedule(delay: Controller.settleTime) } else { self?.refresh() }
             }
         })
         refresh()
@@ -194,7 +195,7 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     @objc func recover() {
         guard MacDesktop.trusted else { return }
-        let windows = MacDesktop.windows()
+        let windows = MacDesktop.windows().windows
         for record in state.windows where state.minimizedByManager.contains(record.id) || state.parkedByManager[record.id] != nil {
             let matches = windows.filter {
                 $0.appID == record.appID &&
@@ -315,21 +316,39 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
         // A fullscreen window lives in its own Space; leave everything alone until it exits.
         if MacDesktop.focusedIsFullscreen() { refresh(); return }
+        if let changed = screensChanged {
+            let wait = Self.settleTime - Date().timeIntervalSince(changed)
+            if wait > 0 { schedule(delay: wait + 0.05); return }
+            screensChanged = nil
+        }
         let displays = displays()
         guard !displays.isEmpty else { return }
         let known = state.profiles[DesktopState.topologyKey(displays)] != nil
         state.ensureProfile(displays: displays)
+        // Back on a profile used before: its workspaces and takeovers return, and every tile is redone.
+        let switched = state.enterProfile(displays: displays)
+        if switched || lastProfile != DesktopState.topologyKey(displays) {
+            applied.removeAll()
+            refused.removeAll()
+            failures.removeAll()
+            lastShown = []
+        }
         announceProfile(displays: displays, new: !known)
         var current: [UUID: MacDesktop.Window] = [:]
         var created: [UUID] = []
-        for window in MacDesktop.windows() {
+        let (found, unreachable) = MacDesktop.windows()
+        // Records whose window is still there (or whose app is too busy to say).
+        let bound = Set(bindings.filter { _, old in
+            unreachable.contains(old.pid) || found.contains { CFEqual($0.element, old.element) }
+        }.keys)
+        for window in found {
             let existing = bindings.first { CFEqual($0.value.element, window.element) }?.key
-            let matches = state.windows.filter { record in
-                record.appID == window.appID && current[record.id] == nil &&
-                ((!window.identifier.isEmpty && record.accessibilityID == window.identifier) ||
-                 (!window.title.isEmpty && record.title == window.title))
-            }
-            let id = existing ?? (matches.count == 1 ? matches.first?.id : nil) ?? UUID()
+            // A record with no window (after a restart, or when its app relaunched) is recognised by
+            // identifier, else by title. One that already has a window is never given to another.
+            let free = state.windows.filter { $0.appID == window.appID && current[$0.id] == nil && !bound.contains($0.id) }
+            let match = free.first { !window.identifier.isEmpty && $0.accessibilityID == window.identifier }
+                ?? free.first { !window.title.isEmpty && $0.title == window.title }
+            let id = existing ?? match?.id ?? UUID()
             if let index = state.windows.firstIndex(where: { $0.id == id }) {
                 state.windows[index].title = window.title
             } else {
@@ -337,24 +356,40 @@ final class Controller: NSObject, NSApplicationDelegate {
                 let claimed = state.categories.contains { $0.apps.contains(window.appID) }
                 let home = state.home(for: window.appID, guess: Advisor.kind(window.appID))
                 // A small extra window from a browser is a sign-in or share popup: it floats too.
-                let popup = home == "browser" && window.frame.width < 900 && window.frame.height < 820
-                    && (current.values.contains { $0.appID == window.appID } || bindings.values.contains { $0.appID == window.appID })
+                let popup = home == "browser" && (window.title == "Picture-in-Picture" || window.frame.width < 900 && window.frame.height < 820
+                    && (current.values.contains { $0.appID == window.appID } || bindings.values.contains { $0.appID == window.appID }))
                 let category = window.settings || window.fixedSize && !claimed || popup ? state.others?.id ?? home : home
                 let live = Set(current.keys).union(bindings.keys)
-                state.windows.append(WindowRecord(id: id, appID: window.appID, title: window.title,
-                                                  accessibilityID: window.identifier, category: category,
-                                                  workspace: state.freeWorkspace(in: category, live: live)))
+                // A simulator joins the workspace the other simulators are in.
+                let companions = state.companionSlot(for: window.appID, live: live)
+                var record = WindowRecord(id: id, appID: window.appID, title: window.title,
+                                          accessibilityID: window.identifier, category: companions?.category ?? category,
+                                          workspace: companions?.workspace ?? state.freeWorkspace(in: category, live: live))
+                if companions != nil { record.together = true }
+                state.windows.append(record)
                 created.append(id)
             }
             current[id] = window
         }
+        // An app too busy to answer still has its windows; they keep their places.
+        for (id, window) in bindings where current[id] == nil && unreachable.contains(window.pid) { current[id] = window }
         let firstPass = bindings.isEmpty
         bindings = current
-        if firstPass { state.resort(live: Set(current.keys), guess: Advisor.kind) }
+        if firstPass {
+            // Apps hidden when Spacey starts were hidden by the copy that ran before; they're still its to show.
+            for app in NSWorkspace.shared.runningApplications where app.isHidden { hiddenByManager[app.processIdentifier] = .distantPast }
+            state.resort(live: Set(current.keys), guess: Advisor.kind)
+            state.gather(live: Set(current.keys))
+        }
         // A closed window with no title or identifier can never be recognised again; forget it.
         state.windows.removeAll { current[$0.id] == nil && $0.title.isEmpty && $0.accessibilityID.isEmpty }
+        state.trim(live: Set(current.keys))
         if !firstPass { created.forEach(classify) }
-        if adoptFocus, let id = focusedID, id != state.focusedWindow || state.focusedCategory != state.record(id)?.category {
+        if switched {
+            state.settle(visible: Set(bindings.filter { !$0.value.minimized }.keys), displays: displays)
+            // Whatever you're using right now stays in front, whatever the profile showed last time.
+            if let id = focusedID, !state.isOverlay(id), bindings[id]?.minimized == false { state.follow(id, displays: displays) }
+        } else if adoptFocus, let id = focusedID, id != state.focusedWindow || state.focusedCategory != state.record(id)?.category {
             adopt(id, displays: displays)
         }
         state.pruneOverrides(live: Set(bindings.keys), displays: displays)
@@ -370,8 +405,7 @@ final class Controller: NSObject, NSApplicationDelegate {
                 state.fallBack(from: record.category, workspace: record.workspace, visible: visible, displays: displays)
             }
         }
-        let live = bindings.map { LiveWindow(id: $0.key, frame: $0.value.frame, minimized: $0.value.minimized) }
-        let plan = state.plan(displays: displays, live: live, gap: config.gap)
+        let plan = state.plan(displays: displays, live: liveWindows, gap: config.gap)
         lastShown = Set(plan.filter { !$0.hidden && !state.isOverlay($0.id) }.map(\.id))
         var overlays: Set<UUID> = []
         let here = workingDisplay(displays)
@@ -393,6 +427,7 @@ final class Controller: NSObject, NSApplicationDelegate {
                     }
                     MacDesktop.setPosition(window, DesktopState.parkingFrame(for: window.frame, on: home, among: displays))
                     applied[placement.id] = nil
+                    refused[placement.id] = nil
                 } else {
                     if window.minimized && state.minimizedByManager.contains(placement.id) {
                         try MacDesktop.setMinimized(window, false)
@@ -408,9 +443,9 @@ final class Controller: NSObject, NSApplicationDelegate {
                         continue
                     }
                     guard let target = placement.frame else { continue }
-                    // Fixed-size windows (System Settings, dialogs) can't fill a tile; they stay centred
-                    // in their spot, and are put back there if moved.
-                    if failedFrames.contains(placement.id) {
+                    // A window that can't be resized, or that refused this tile, keeps its size: it sits
+                    // centred in its spot, and is put back there if moved.
+                    if !window.resizable || refused[placement.id] == target {
                         let centred = Frame(x: target.midX - window.frame.width / 2, y: max(target.y, target.midY - window.frame.height / 2),
                                             width: window.frame.width, height: window.frame.height)
                         if !MacDesktop.near(window.frame, centred) { MacDesktop.setPosition(window, centred) }
@@ -428,7 +463,8 @@ final class Controller: NSObject, NSApplicationDelegate {
                         failures[placement.id, default: 0] += 1
                         if failures[placement.id]! >= 4 {
                             failures[placement.id] = nil
-                            failedFrames.insert(placement.id)
+                            refused[placement.id] = target
+                            retry = true
                         } else {
                             retry = true
                         }
@@ -482,34 +518,43 @@ final class Controller: NSObject, NSApplicationDelegate {
         for (pid, windows) in Dictionary(grouping: bindings, by: { $0.value.pid }) {
             guard let app = NSRunningApplication(processIdentifier: pid) else { continue }
             let parked = windows.allSatisfy { away.contains($0.key) || $0.value.minimized }
-            if parked && pid != frontmost && !app.isHidden && windows.contains(where: { !$0.value.minimized }) {
-                if app.hide() { hiddenByManager.insert(pid) }
-            } else if !parked && app.isHidden && hiddenByManager.contains(pid) {
-                app.unhide()
-                hiddenByManager.remove(pid)
+            if parked {
+                // hide() and unhide() report failure even when they work, so their results are ignored.
+                if pid != frontmost, !app.isHidden, windows.contains(where: { !$0.value.minimized }) {
+                    app.hide()
+                    hiddenByManager[pid] = Date()
+                }
+            } else if app.isHidden {
+                if hiddenByManager[pid] != nil { app.unhide() }
+            } else if let hidden = hiddenByManager[pid], Date().timeIntervalSince(hidden) > 1 {
+                hiddenByManager[pid] = nil
             }
         }
-        hiddenByManager = hiddenByManager.filter { pid in NSRunningApplication(processIdentifier: pid)?.isHidden == true }
+        hiddenByManager = hiddenByManager.filter { NSRunningApplication(processIdentifier: $0.key) != nil }
     }
 
     func unhideAll() {
-        for pid in hiddenByManager { NSRunningApplication(processIdentifier: pid)?.unhide() }
+        for pid in hiddenByManager.keys { NSRunningApplication(processIdentifier: pid)?.unhide() }
         hiddenByManager.removeAll()
     }
 
     // A pass every five seconds catches whatever slipped by: an app moving its own window, a missed
-    // event, a new window settling. Windows already in place aren't touched. Every thirty seconds,
-    // windows that refused to resize get another try.
+    // event, a new window settling. Windows already in place aren't touched.
     func startSafetyPass() {
         safety?.invalidate()
         safety = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.enabled else { return }
-                self.safetyTicks += 1
-                if self.safetyTicks % 6 == 0 { self.failedFrames.removeAll() }
                 self.schedule(delay: 0)
             }
         }
+    }
+
+    // How long the monitors must hold still before windows are arranged for them.
+    static let settleTime = 1.2
+
+    var liveWindows: [LiveWindow] {
+        bindings.map { LiveWindow(id: $0.key, frame: $0.value.frame, minimized: $0.value.minimized, fixed: !$0.value.resizable) }
     }
 
     // Focus moved to `id`. A window that was offscreen (a link opened from Slack, Cmd-Tab, a new
@@ -530,7 +575,8 @@ final class Controller: NSObject, NSApplicationDelegate {
             let slot = state.overrides["\(display.id)|\(category)"]
             return slot.map { $0.category == record.category && $0.workspace == record.workspace } ?? (category == record.category)
         } ?? record.category
-        if window.category == area && state.overrides["\(display.id)|\(area)"] == nil {
+        if window.category == area {
+            // Its own area: just show its workspace there (which also ends any takeover).
             state.select(workspace: window.workspace, in: area, on: display, displays: displays)
             state.focusedWindow = id
         } else {
@@ -767,7 +813,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         guard enabled, let category = state.focusedCategory,
               let display = state.screen(of: category, displays: displays()) else { return }
         state.setLayout(layout, display: display, category: category)
-        failedFrames.removeAll()
+        refused.removeAll()
         applied.removeAll()
         reconcile()
     }
@@ -790,8 +836,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
 
     var visibleWindows: [(UUID, Frame)] {
-        state.plan(displays: displays(), live: bindings.map { LiveWindow(id: $0.key, frame: $0.value.frame, minimized: $0.value.minimized) },
-                   gap: config.gap).compactMap { placement in placement.frame.map { (placement.id, $0) } }
+        state.plan(displays: displays(), live: liveWindows, gap: config.gap).compactMap { placement in placement.frame.map { (placement.id, $0) } }
     }
 
     func focus(_ direction: Direction) {
@@ -924,7 +969,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         if !MacDesktop.trusted { menu.addItem(item("Grant Accessibility access…", #selector(requestAccess))) }
         menu.addItem(item("Edit config…", #selector(openConfig)))
         menu.addItem(item("Reload config", #selector(reloadConfig)))
-        if !failedFrames.isEmpty { menu.addItem(item("Retile fixed-size windows", #selector(retry))) }
+        if !refused.isEmpty { menu.addItem(item("Retile fixed-size windows", #selector(retry))) }
         if let error = lastError {
             let entry = item(String(error.prefix(140)), nil)
             entry.isEnabled = false
@@ -1220,7 +1265,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     @objc func requestAccess() { MacDesktop.requestAccess() }
     @objc func horizontal() { setLayout(.horizontal) }
     @objc func vertical() { setLayout(.vertical) }
-    @objc func retry() { failedFrames.removeAll(); applied.removeAll(); reconcile() }
+    @objc func retry() { refused.removeAll(); applied.removeAll(); reconcile() }
 
     // MARK: Rex
 
@@ -1487,7 +1532,7 @@ if CommandLine.arguments.contains("--rex") {
     }
     let state = (try? StateStore(url: support.appendingPathComponent("desktop.json")).load()) ?? DesktopState()
     let displays = MacDesktop.displays()
-    let windows = MacDesktop.windows().map { window in
+    let windows = MacDesktop.windows().windows.map { window in
         let record = state.windows.first { $0.appID == window.appID && (!window.title.isEmpty && $0.title == window.title) }
         return Item(app: window.appID, category: record?.category, workspace: record?.workspace, frame: window.frame, minimized: window.minimized)
     }

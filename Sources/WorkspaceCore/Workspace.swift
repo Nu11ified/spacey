@@ -128,9 +128,21 @@ public struct Profile: Codable, Equatable, Sendable {
     // The monitors as they were last connected, so setup can draw a profile that isn't in use and
     // a new desk can start from the profile whose monitors look most like its own.
     public var displays: [Display]?
+    // What it was showing when its monitors were last unplugged, brought back when they return.
+    public var session: Session?
 
     public init(name: String, screens: [String: ScreenSetup], unplaced: [String]? = nil, displays: [Display]? = nil) {
         self.name = name; self.screens = screens; self.unplaced = unplaced; self.displays = displays
+    }
+}
+
+// Each category's workspace and every takeover, as a profile last had them.
+public struct Session: Codable, Equatable, Sendable {
+    public var workspaces: [String: Int]
+    public var overrides: [String: Slot]
+
+    public init(workspaces: [String: Int], overrides: [String: Slot]) {
+        self.workspaces = workspaces; self.overrides = overrides
     }
 }
 
@@ -147,9 +159,11 @@ public struct LiveWindow: Sendable {
     public var id: UUID
     public var frame: Frame
     public var minimized: Bool
+    // Can be moved but not resized (a phone simulator): it keeps its size inside its tile.
+    public var fixed: Bool
 
-    public init(id: UUID, frame: Frame, minimized: Bool = false) {
-        self.id = id; self.frame = frame; self.minimized = minimized
+    public init(id: UUID, frame: Frame, minimized: Bool = false, fixed: Bool = false) {
+        self.id = id; self.frame = frame; self.minimized = minimized; self.fixed = fixed
     }
 }
 
@@ -180,12 +194,14 @@ public struct DesktopState: Codable, Equatable, Sendable {
     public var parkedByManager: [UUID: Frame] = [:]
     // "displayID|categoryID" → what that area shows instead, until restored.
     public var overrides: [String: Slot] = [:]
+    // The profile whose monitors were connected last, to notice a change even across a restart.
+    public var activeProfile: String?
 
     public init() {}
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, categories, windows, profiles, workspaces, focusedCategory, focusedWindow, solo,
-             windowLayouts, minimizedByManager, parkedByManager, overrides
+             windowLayouts, minimizedByManager, parkedByManager, overrides, activeProfile
     }
 
     // Fields added after a file was written decode to their defaults instead of rejecting the file.
@@ -203,6 +219,7 @@ public struct DesktopState: Codable, Equatable, Sendable {
         minimizedByManager = try c.decodeIfPresent(Set<UUID>.self, forKey: .minimizedByManager) ?? []
         parkedByManager = try c.decodeIfPresent([UUID: Frame].self, forKey: .parkedByManager) ?? [:]
         overrides = try c.decodeIfPresent([String: Slot].self, forKey: .overrides) ?? [:]
+        activeProfile = try c.decodeIfPresent(String.self, forKey: .activeProfile)
     }
 
     public static func topologyKey(_ displays: [Display]) -> String {
@@ -267,6 +284,43 @@ public struct DesktopState: Codable, Equatable, Sendable {
     public func freeWorkspace(in category: String, live: Set<UUID>) -> Int {
         let taken = Set(windows.filter { $0.category == category && live.contains($0.id) }.map(\.workspace))
         return (1...9).first { !taken.contains($0) } ?? workspace(of: category)
+    }
+
+    // Apps whose windows belong side by side in one workspace: the phone simulators and the tools
+    // that drive them.
+    public static let companions: Set<String> = ["com.apple.iphonesimulator", "dev.reactnative.devtools"]
+
+    // Where a new window from a companion app goes: the workspace the others are already in.
+    public func companionSlot(for appID: String, live: Set<UUID>) -> Slot? {
+        guard Self.companions.contains(appID) else { return nil }
+        return windows.first { Self.companions.contains($0.appID) && live.contains($0.id) && !isOverlay($0.id) }
+            .map { Slot(category: $0.category, workspace: $0.workspace) }
+    }
+
+    // Brings every companion window into the workspace of the first one.
+    public mutating func gather(live: Set<UUID>) {
+        let members = windows.indices.filter { Self.companions.contains(windows[$0].appID) && live.contains(windows[$0].id) && !isOverlay(windows[$0].id) }
+        guard let first = members.first, members.count > 1 else { return }
+        for index in members.dropFirst() {
+            windows[index].category = windows[first].category
+            windows[index].workspace = windows[first].workspace
+            windows[index].together = true
+        }
+    }
+
+    // Records of closed windows are kept so a relaunched app's windows find their workspaces again,
+    // but only the newest few per app.
+    public mutating func trim(live: Set<UUID>, keeping limit: Int = 8) {
+        var kept: [String: Int] = [:]
+        var stale: Set<UUID> = []
+        for record in windows.reversed() where !live.contains(record.id) {
+            kept[record.appID, default: 0] += 1
+            if kept[record.appID]! > limit { stale.insert(record.id) }
+        }
+        guard !stale.isEmpty else { return }
+        windows.removeAll { stale.contains($0.id) }
+        minimizedByManager.subtract(stale)
+        parkedByManager = parkedByManager.filter { !stale.contains($0.key) }
     }
 
     // Focus following a window: its category comes forward and shows the window's workspace. If the
@@ -538,6 +592,31 @@ public struct DesktopState: Codable, Equatable, Sendable {
         profiles[key] = nil
     }
 
+    // The monitors changed. Remembers what the profile being left was showing and brings back what
+    // the one for these monitors showed last time. Returns whether the profile changed.
+    public mutating func enterProfile(displays: [Display]) -> Bool {
+        let key = Self.topologyKey(displays)
+        guard activeProfile != key else { return false }
+        let previous = activeProfile
+        if let previous { profiles[previous]?.session = Session(workspaces: workspaces, overrides: overrides) }
+        activeProfile = key
+        if let session = profiles[key]?.session {
+            workspaces = session.workspaces
+            overrides = session.overrides
+        }
+        return previous != nil
+    }
+
+    // An area whose workspace has no window left shows the nearest one that has.
+    public mutating func settle(visible: Set<UUID>, displays: [Display]) {
+        for category in categories where !category.overlay {
+            for host in hosts(of: category.id, displays: displays) {
+                fallBack(from: category.id, workspace: workspace(of: category.id, on: host, displays: displays),
+                         visible: visible, displays: displays)
+            }
+        }
+    }
+
     public func isUnplaced(_ category: String, displays: [Display]) -> Bool {
         profile(for: displays)?.unplaced?.contains(category) == true
     }
@@ -744,8 +823,13 @@ public struct DesktopState: Codable, Equatable, Sendable {
                 let area = display.usableFrame.inset(gap)
                 let regions = area.split(groups.count, along: setup?.layout ?? area.naturalLayout, gap: gap)
                 for ((category, members), region) in zip(groups, regions) {
-                    let layout = windowLayouts["\(display.id)|\(category)"] ?? region.naturalLayout
-                    for (record, frame) in zip(members, region.split(members.count, along: layout, gap: gap)) {
+                    let live = members.map { liveByID[$0.id]! }
+                    // A window that can't be resized picks the direction: a tall phone stands beside
+                    // the others, never stacked under them.
+                    let layout = live.first(where: \.fixed).map { $0.frame.height >= $0.frame.width ? TileLayout.horizontal : .vertical }
+                        ?? windowLayouts["\(display.id)|\(category)"] ?? region.naturalLayout
+                    let slots = Self.slots(for: live, in: region, along: layout, gap: gap)
+                    for (record, frame) in zip(members, slots) {
                         result.append(Placement(id: record.id, frame: frame, hidden: false))
                         shown.insert(record.id)
                     }
@@ -761,6 +845,24 @@ public struct DesktopState: Codable, Equatable, Sendable {
             result.append(Placement(id: record.id, frame: nil, hidden: true))
         }
         return result
+    }
+
+    // Shares a region among windows. One that can't be resized takes only the room it needs, and
+    // the others get the rest.
+    static func slots(for windows: [LiveWindow], in region: Frame, along layout: TileLayout, gap: Double) -> [Frame] {
+        let flexible = windows.filter { !$0.fixed }.count
+        guard flexible > 0, flexible < windows.count else { return region.split(windows.count, along: layout, gap: gap) }
+        let total = (layout == .horizontal ? region.width : region.height) - gap * Double(windows.count - 1)
+        let share = total / Double(windows.count)
+        let lengths = windows.map { $0.fixed ? min(layout == .horizontal ? $0.frame.width : $0.frame.height, share) : 0 }
+        let rest = (total - lengths.reduce(0, +)) / Double(flexible)
+        var offset = layout == .horizontal ? region.x : region.y
+        return zip(windows, lengths).map { window, fixed in
+            let length = window.fixed ? fixed : rest
+            defer { offset += length + gap }
+            return layout == .horizontal ? Frame(x: offset, y: region.y, width: length, height: region.height)
+                : Frame(x: region.x, y: offset, width: region.width, height: length)
+        }
     }
 
     // The nearest visible window in a direction, by centre, across every display. Windows straight

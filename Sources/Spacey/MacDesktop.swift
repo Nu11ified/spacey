@@ -28,6 +28,8 @@ final class MacDesktop {
         // zoomed does when no category claims its app.
         var settings = false
         var fixedSize = false
+        // False for a window that can be moved but not resized, like a phone simulator.
+        var resizable = true
     }
 
     static let settingsTitles: Set<String> = ["Settings", "Preferences", "Options", "Settings…", "Preferences…"]
@@ -73,9 +75,14 @@ final class MacDesktop {
         }
     }
 
+    // Set when an app was too busy to answer, so its windows aren't mistaken for closed.
+    static var timedOut = false
+
     static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        let result = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        if result == .cannotComplete { timedOut = true }
+        guard result == .success else { return nil }
         return value
     }
 
@@ -99,14 +106,19 @@ final class MacDesktop {
         return [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute].allSatisfy { attribute(window, $0) != nil }
     }
 
-    static func windows() -> [Window] {
-        guard trusted else { return [] }
-        return NSWorkspace.shared.runningApplications.filter {
+    // Every manageable window, and the apps that were too busy to say what windows they have. A
+    // browser in the middle of loading a page can miss the deadline; its windows are still there.
+    static func windows() -> (windows: [Window], unreachable: Set<pid_t>) {
+        guard trusted else { return ([], []) }
+        var unreachable: Set<pid_t> = []
+        let found = NSWorkspace.shared.runningApplications.filter {
             $0.activationPolicy == .regular && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
         }.flatMap { app -> [Window] in
             guard let appID = app.bundleIdentifier else { return [] }
             let element = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(element, 0.25)
+            timedOut = false
+            defer { if timedOut { unreachable.insert(app.processIdentifier) } }
             guard let windows = attribute(element, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
             return windows.compactMap { window in
                 guard isWindow(window),
@@ -116,15 +128,18 @@ final class MacDesktop {
                 var sizeSettable = DarwinBoolean(false)
                 AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &positionSettable)
                 AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &sizeSettable)
-                guard positionSettable.boolValue && sizeSettable.boolValue else { return nil }
+                // Simulator windows can't be resized, but they still belong in a workspace.
+                guard positionSettable.boolValue, sizeSettable.boolValue || DesktopState.companions.contains(appID) else { return nil }
                 let title = attribute(window, kAXTitleAttribute) as? String ?? ""
                 return Window(element: window, pid: app.processIdentifier, appID: appID, title: title,
                               identifier: attribute(window, kAXIdentifierAttribute) as? String ?? "",
                               frame: rect,
                               minimized: attribute(window, kAXMinimizedAttribute) as? Bool ?? false,
-                              settings: isSettings(window, title: title), fixedSize: isFixedSize(window))
+                              settings: isSettings(window, title: title), fixedSize: isFixedSize(window),
+                              resizable: sizeSettable.boolValue)
             }
         }
+        return (found, unreachable)
     }
 
     static func setMinimized(_ window: Window, _ minimized: Bool) throws {

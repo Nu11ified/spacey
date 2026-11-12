@@ -65,6 +65,12 @@ its screen. A new set of monitors gets a new profile. If its monitors match a
 saved profile's (the same models in the same shapes, like a hot desk), it starts
 as a copy of that one; otherwise categories are spread across the screens.
 
+Each profile remembers what it was showing: every category's workspace and any
+area a window had taken over. Plug the monitors back in and the desk is as you
+left it, except that the window you're using right now stays in front. Spacey
+waits until the monitors have held still for about a second before moving
+anything, because a dock or hub brings its displays up one at a time.
+
 The top of the Screens tab lists every profile with a small drawing of its
 monitors. Click a name to rename it. From a profile's ⋯ menu you can copy its
 layout onto the monitors connected now, or delete one you no longer use.
@@ -94,12 +100,21 @@ appearing somewhere else. That monitor's bar then shows a **↩** button with
 what the area showed before, such as ↩ Comms 1, and clicking it puts that back.
 Picking a workspace for that area also ends the takeover.
 
+The iOS Simulator and React Native DevTools go to Agents and **share one
+workspace**: each new simulator joins the others. A simulator can't be resized,
+so it keeps its size and takes only the width it needs, standing beside the
+other windows, which get the rest.
+
 Windows always snap to their tiles, as in Hyprland. Let go of a dragged window
 and it snaps back; drop it on another window and the two swap places, even
 across monitors. Resizing one by hand snaps it back too. A window that refuses
-its size is retried, and only one that keeps refusing (System Settings, some
-dialogs) sits centred in its spot instead. A pass every five seconds puts back
-anything that slipped.
+its size is retried, and only one that keeps refusing sits centred in its spot
+instead, until its tile changes. A pass every five seconds puts back anything
+that slipped.
+
+A window keeps its place for as long as it's open, whatever its title becomes.
+An app too busy to answer (a browser in the middle of a sign-in, say) is left
+exactly where it is rather than being treated as closed.
 
 Closing or minimizing a window takes its workspace with it: the area moves to
 the nearest workspace of that category that still has a window, or gives its

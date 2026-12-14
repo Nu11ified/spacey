@@ -41,11 +41,14 @@ final class Dock {
     }
 
     func update(categories: [WorkspaceCore.Category], active: String, apps: [App], waiting: Int, hidden: Bool) {
-        withAnimation(.easeOut(duration: 0.2)) {
-            model.categories = categories
-            model.active = active
-            model.apps = apps
-            model.waiting = waiting
+        // Only touch the model when something changed: every assignment redraws the dock.
+        if model.categories != categories || model.active != active || model.apps != apps || model.waiting != waiting {
+            withAnimation(.easeOut(duration: 0.2)) {
+                model.categories = categories
+                model.active = active
+                model.apps = apps
+                model.waiting = waiting
+            }
         }
         guard !hidden, let screen = NSScreen.screens.first else { hide(); return }
         DispatchQueue.main.async { [self] in

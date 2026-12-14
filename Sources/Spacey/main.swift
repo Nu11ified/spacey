@@ -14,6 +14,12 @@ final class Controller: NSObject, NSApplicationDelegate {
     var enabled = false
     var statusItem: NSStatusItem!
     var pending: DispatchWorkItem?
+    // A refresh asked for by Rex, waiting to run (see refreshSoon).
+    var rexRefresh: DispatchWorkItem?
+    // The last status.json written, so an unchanged status isn't written again.
+    var lastStatus: Data?
+    // App icons and names by bundle ID: loading them is the costly part of a dock refresh.
+    var dockApps: [String: (url: URL, name: String, icon: NSImage)] = [:]
     var observers: [NSObjectProtocol] = []
     var axObservers: [pid_t: AXObserver] = [:]
     var hotKeys: [EventHotKeyRef] = []
@@ -107,6 +113,12 @@ final class Controller: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated { self?.schedule() }
             })
         }
+        // An app that launches may have been updated or moved since its icon was cached.
+        observers.append(center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil,
+                                            queue: .main) { [weak self] note in
+            let id = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            MainActor.assumeIsolated { if let id { self?.dockApps[id] = nil } }
+        })
         observers.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil,
                                             queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -899,8 +911,12 @@ final class Controller: NSObject, NSApplicationDelegate {
                             solo: state.solo, windows: bindings.count, waiting: rex.board.attention.count,
                             intelligence: Advisor.status, error: lastError)
         let url = store.url.deletingLastPathComponent().appendingPathComponent("status.json")
+        // Sorted keys, so the same status encodes to the same bytes and is written only when it changes.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let data = try? encoder.encode(status), data != lastStatus else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(status) { try? data.write(to: url, options: .atomic) }
+        if (try? data.write(to: url, options: .atomic)) != nil { lastStatus = data }
     }
 
     func rebuildMenu() {
@@ -1027,14 +1043,23 @@ final class Controller: NSObject, NSApplicationDelegate {
         let running = state.windows.filter { $0.category == category.id && bindings[$0.id] != nil }.map(\.appID)
         var seen: Set<String> = []
         let apps = (running + category.apps).filter { seen.insert($0).inserted }.compactMap { id -> Dock.App? in
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return nil }
-            return Dock.App(id: id, name: FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: ""),
-                            icon: NSWorkspace.shared.icon(forFile: url.path),
+            guard let app = dockApp(id) else { return nil }
+            return Dock.App(id: id, name: app.name, icon: app.icon,
                             running: !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty,
                             badge: id == RexBridge.bundleID ? rex.board.attention.count : 0)
         }.prefix(10)
         dock.update(categories: state.categories, active: category.id, apps: Array(apps), waiting: rex.board.attention.count,
                     hidden: enabled && MacDesktop.focusedIsFullscreen())
+    }
+
+    // An app's location, display name and icon, looked up once and kept until the app next launches.
+    func dockApp(_ id: String) -> (url: URL, name: String, icon: NSImage)? {
+        if let app = dockApps[id] { return app }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return nil }
+        let app = (url: url, name: FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: ""),
+                   icon: NSWorkspace.shared.icon(forFile: url.path))
+        dockApps[id] = app
+        return app
     }
 
     // MARK: Setup window
@@ -1291,15 +1316,31 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
 
     func rexChanged(_ change: RexChange) {
-        overlays.model.connected = rex.connected
-        overlays.model.rexAvailable = RexBridge.appRunning
-        overlays.model.update(from: rex.board)
-        overlays.relayout()
         if case .needsUser(let block) = change, !RexBridge.appFrontmost,
            let pane = rex.board.panes[block], pane.state == .blocked || pane.state == .error {
             overlays.showToast(.init(pane: pane, session: rex.board.label(for: pane)))
         }
-        refresh()
+        refreshSoon()
+    }
+
+    // Rex sends an event for every pane that changes, many a second while agents work. Each one
+    // used to rebuild the menu, bar, dock and status file (~40 refreshes a second, most of a core).
+    // Now a burst of events refreshes at most once per `delay`, and a steady stream still updates.
+    func refreshSoon(delay: Double = 0.25) {
+        guard rexRefresh == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.rexRefresh = nil
+                self.overlays.model.connected = self.rex.connected
+                self.overlays.model.rexAvailable = RexBridge.appRunning
+                self.overlays.model.update(from: self.rex.board)
+                self.overlays.relayout()
+                self.refresh()
+            }
+        }
+        rexRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func jump(to pane: RexPane) {

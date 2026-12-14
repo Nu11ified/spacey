@@ -13,10 +13,20 @@ enum Advisor {
         return WorkspaceCore.Category.guess(forKind: kind)
     }
 
-    static var available: Bool { SystemLanguageModel.default.availability == .available }
+    @MainActor static var available: Bool { availability == .available }
 
-    static var status: String {
-        switch SystemLanguageModel.default.availability {
+    // Asking for availability builds a model bundle and registers system observers each time, and
+    // the menu and status ask on every refresh. Ask at most once a minute; it rarely changes.
+    @MainActor private static var checked: (at: Date, value: SystemLanguageModel.Availability)?
+    @MainActor static var availability: SystemLanguageModel.Availability {
+        if let checked, Date().timeIntervalSince(checked.at) < 60 { return checked.value }
+        let value = SystemLanguageModel.default.availability
+        checked = (Date(), value)
+        return value
+    }
+
+    @MainActor static var status: String {
+        switch availability {
         case .available: "On"
         case .unavailable(.appleIntelligenceNotEnabled): "Off: turn on Apple Intelligence in System Settings"
         case .unavailable(.modelNotReady): "Downloading the model"
@@ -38,7 +48,7 @@ enum Advisor {
 
     // Three to six categories covering the apps in `windows`, or nil if the model isn't available.
     static func propose(from windows: [Window]) async -> [WorkspaceCore.Category]? {
-        guard available, !windows.isEmpty else { return nil }
+        guard await available, !windows.isEmpty else { return nil }
         let bundles = Array(Set(windows.map(\.bundleID))).sorted()
         do {
             let category = DynamicGenerationSchema(name: "Category", properties: [
@@ -74,7 +84,7 @@ enum Advisor {
 
     // The category id a window belongs in, or nil when the model isn't sure.
     static func classify(_ window: Window, into categories: [WorkspaceCore.Category]) async -> String? {
-        guard available, !categories.isEmpty else { return nil }
+        guard await available, !categories.isEmpty else { return nil }
         let names = categories.map(\.name)
         let floating = categories.first { $0.overlay }.map {
             " \($0.name) floats over the work: file browsing, settings, system utilities, VPNs, password managers " +
